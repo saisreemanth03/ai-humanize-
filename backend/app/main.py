@@ -24,6 +24,7 @@ from app.schemas import (
 )
 from app.services.auth_db import (
     init_db,
+    is_postgres_enabled,
     register_user,
     authenticate_user,
     get_user_by_token,
@@ -70,7 +71,13 @@ async def value_error(_, exc):
 @app.get("/")
 def root():
     has_key = bool(os.getenv("OPENAI_API_KEY") or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
-    return {"name": "HumanizeAI API", "status": "ok", "ai_configured": has_key, "track": "Problem Track 02 - Natural Language Refinement"}
+    return {
+        "name": "HumanizeAI API",
+        "status": "ok",
+        "ai_configured": has_key,
+        "database": "postgresql" if is_postgres_enabled() else "sqlite",
+        "track": "Problem Track 02 - Natural Language Refinement",
+    }
 
 @app.get("/health")
 def health():

@@ -7,10 +7,29 @@ import sqlite3
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "humanizeai.db"
 TMP_DB_PATH = Path(tempfile.gettempdir()) / "humanizeai.db"
+
+_INITIALIZED_TARGET: Optional[str] = None
+
+
+def _get_postgres_url() -> Optional[str]:
+    if os.getenv("AUTH_DB_PATH"):
+        return None
+    raw = (os.getenv("DATABASE_URL") or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://") :]
+    if raw.startswith("postgresql://"):
+        return raw
+    return None
+
+
+def is_postgres_enabled() -> bool:
+    return bool(_get_postgres_url())
 
 
 def get_db_path() -> Path:
@@ -26,25 +45,96 @@ def get_db_path() -> Path:
         return TMP_DB_PATH
 
 
-def _connect() -> sqlite3.Connection:
-    db_path = get_db_path()
-    try:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        db_path = TMP_DB_PATH
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=10.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+def _active_target_key() -> str:
+    pg_url = _get_postgres_url()
+    if pg_url:
+        return f"pg:{pg_url}"
+    return f"sqlite:{get_db_path()}"
 
 
-def init_db() -> None:
-    with _connect() as conn:
-        conn.execute(
-            """
+class _DBSession:
+    """Thin database wrapper providing uniform SQL execution across PostgreSQL and SQLite."""
+
+    def __init__(self) -> None:
+        pg_url = _get_postgres_url()
+        if pg_url:
+            try:
+                import psycopg
+                from psycopg.rows import dict_row
+            except ImportError as exc:
+                raise RuntimeError(
+                    "DATABASE_URL is configured for PostgreSQL, but 'psycopg[binary]' is not installed."
+                ) from exc
+            self.backend = "postgres"
+            self.conn = psycopg.connect(pg_url, row_factory=dict_row, connect_timeout=10)
+        else:
+            self.backend = "sqlite"
+            db_path = get_db_path()
+            try:
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                db_path = TMP_DB_PATH
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path), timeout=10.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            self.conn = conn
+
+    def __enter__(self) -> "_DBSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if exc_type is not None:
+                self.conn.rollback()
+        finally:
+            self.conn.close()
+
+    def _adapt_sql(self, sql: str) -> str:
+        if self.backend == "postgres":
+            return sql.replace("?", "%s")
+        return sql
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()):
+        return self.conn.execute(self._adapt_sql(sql), params)
+
+    def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> Optional[dict[str, Any]]:
+        row = self.execute(sql, params).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+
+    def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        rows = self.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_returning_id(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        if self.backend == "postgres":
+            row = self.execute(f"{sql} RETURNING id", params).fetchone()
+            return int(row["id"])
+        cursor = self.execute(sql, params)
+        return int(cursor.lastrowid)
+
+    def commit(self) -> None:
+        self.conn.commit()
+
+
+def _connect() -> _DBSession:
+    return _DBSession()
+
+
+def init_db(force: bool = False) -> None:
+    global _INITIALIZED_TARGET
+    target_key = _active_target_key()
+    if not force and _INITIALIZED_TARGET == target_key:
+        return
+
+    with _connect() as db:
+        id_col = "SERIAL PRIMARY KEY" if db.backend == "postgres" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_col},
                 full_name TEXT NOT NULL,
                 email TEXT NOT NULL UNIQUE,
                 username TEXT NOT NULL UNIQUE,
@@ -57,51 +147,58 @@ def init_db() -> None:
             )
             """
         )
-        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if db.backend == "postgres":
+            user_cols = {
+                row["column_name"]
+                for row in db.fetchall(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+                    ("users",),
+                )
+            }
+        else:
+            user_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(users)")}
         if "has_password" not in user_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN has_password INTEGER NOT NULL DEFAULT 1")
-        conn.execute(
+            db.execute("ALTER TABLE users ADD COLUMN has_password INTEGER NOT NULL DEFAULT 1")
+
+        db.execute(
             """
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 remember_me INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                expires_at TEXT NOT NULL
             )
             """
         )
-        conn.execute(
-            """
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS user_activity (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id {id_col},
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 context TEXT NOT NULL,
                 tone TEXT NOT NULL,
                 minimal_rewrite INTEGER NOT NULL DEFAULT 0,
                 input_word_count INTEGER NOT NULL DEFAULT 0,
                 output_word_count INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                created_at TEXT NOT NULL
             )
             """
         )
-        conn.execute(
-            """
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS oauth_accounts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id {id_col},
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 provider TEXT NOT NULL,
                 provider_user_id TEXT NOT NULL,
                 email TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                UNIQUE(provider, provider_user_id),
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                UNIQUE(provider, provider_user_id)
             )
             """
         )
-        conn.execute(
+        db.execute(
             """
             CREATE TABLE IF NOT EXISTS oauth_states (
                 state TEXT PRIMARY KEY,
@@ -113,10 +210,21 @@ def init_db() -> None:
             )
             """
         )
-        cols = {row["name"] for row in conn.execute("PRAGMA table_info(oauth_states)").fetchall()}
-        if "frontend_origin" not in cols:
-            conn.execute("ALTER TABLE oauth_states ADD COLUMN frontend_origin TEXT")
-        conn.commit()
+        if db.backend == "postgres":
+            state_cols = {
+                row["column_name"]
+                for row in db.fetchall(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+                    ("oauth_states",),
+                )
+            }
+        else:
+            state_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(oauth_states)")}
+        if "frontend_origin" not in state_cols:
+            db.execute("ALTER TABLE oauth_states ADD COLUMN frontend_origin TEXT")
+
+        db.commit()
+    _INITIALIZED_TARGET = target_key
 
 
 def _utc_now() -> datetime:
@@ -143,12 +251,12 @@ def _compute_avatar_letter(email: str, full_name: str = "") -> str:
     return "U"
 
 
-def _derive_unique_username(conn: sqlite3.Connection, email: str, requested_username: Optional[str]) -> str:
+def _derive_unique_username(db: _DBSession, email: str, requested_username: Optional[str]) -> str:
     if requested_username and requested_username.strip():
         candidate = re.sub(r"[^a-zA-Z0-9._-]", "", requested_username.strip().lower())
         if len(candidate) < 3:
             raise ValueError("Username must be at least 3 characters (letters, numbers, '.', '_', '-').")
-        existing = conn.execute("SELECT id FROM users WHERE username = ?", (candidate,)).fetchone()
+        existing = db.fetchone("SELECT id FROM users WHERE username = ?", (candidate,))
         if existing:
             raise ValueError("That username is already taken. Please choose another.")
         return candidate
@@ -160,22 +268,22 @@ def _derive_unique_username(conn: sqlite3.Connection, email: str, requested_user
 
     candidate = base
     suffix = 1
-    while conn.execute("SELECT id FROM users WHERE username = ?", (candidate,)).fetchone():
+    while db.fetchone("SELECT id FROM users WHERE username = ?", (candidate,)):
         candidate = f"{base}{suffix}"
         suffix += 1
     return candidate
 
 
-def _row_to_user_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
-    count_row = conn.execute(
+def _row_to_user_dict(db: _DBSession, row: dict[str, Any]) -> dict[str, Any]:
+    count_row = db.fetchone(
         "SELECT COUNT(*) AS total FROM user_activity WHERE user_id = ?",
         (row["id"],),
-    ).fetchone()
-    oauth_rows = conn.execute(
+    )
+    oauth_rows = db.fetchall(
         "SELECT provider FROM oauth_accounts WHERE user_id = ? ORDER BY id ASC",
         (row["id"],),
-    ).fetchall()
-    has_pw = bool(row["has_password"]) if "has_password" in row.keys() else True
+    )
+    has_pw = bool(row.get("has_password", 1))
     return {
         "id": row["id"],
         "full_name": row["full_name"],
@@ -190,12 +298,12 @@ def _row_to_user_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
     }
 
 
-def _create_session(conn: sqlite3.Connection, user_id: int, remember_me: bool) -> str:
+def _create_session(db: _DBSession, user_id: int, remember_me: bool) -> str:
     token = secrets.token_urlsafe(32)
     now = _utc_now()
     ttl_days = 30 if remember_me else 1
     expires = now + timedelta(days=ttl_days)
-    conn.execute(
+    db.execute(
         """
         INSERT INTO sessions (token_hash, user_id, remember_me, created_at, expires_at)
         VALUES (?, ?, ?, ?, ?)
@@ -211,7 +319,7 @@ def register_user(
     password: str,
     username: Optional[str] = None,
     remember_me: bool = True,
-) -> dict:
+) -> dict[str, Any]:
     init_db()
     clean_name = full_name.strip()
     clean_email = email.strip().lower()
@@ -227,47 +335,46 @@ def register_user(
     avatar_letter = _compute_avatar_letter(clean_email, clean_name)
     now_iso = _utc_now().isoformat()
 
-    with _connect() as conn:
-        existing_email = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+    with _connect() as db:
+        existing_email = db.fetchone("SELECT id FROM users WHERE email = ?", (clean_email,))
         if existing_email:
             raise ValueError("An account with this email already exists. Please sign in instead.")
 
-        final_username = _derive_unique_username(conn, clean_email, username)
+        final_username = _derive_unique_username(db, clean_email, username)
 
-        cursor = conn.execute(
+        user_id = db.insert_returning_id(
             """
             INSERT INTO users (full_name, email, username, password_hash, password_salt, has_password, avatar_letter, created_at, last_login_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (clean_name, clean_email, final_username, password_hash, password_salt, 1, avatar_letter, now_iso, now_iso),
         )
-        user_id = cursor.lastrowid
-        token = _create_session(conn, user_id, remember_me)
-        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        conn.commit()
-        return {"token": token, "user": _row_to_user_dict(conn, user_row)}
+        token = _create_session(db, user_id, remember_me)
+        user_row = db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
+        db.commit()
+        return {"token": token, "user": _row_to_user_dict(db, user_row)}
 
 
-def authenticate_user(identifier: str, password: str, remember_me: bool = False) -> Optional[dict]:
+def authenticate_user(identifier: str, password: str, remember_me: bool = False) -> Optional[dict[str, Any]]:
     init_db()
     clean_identifier = identifier.strip().lower()
     if not clean_identifier or not password:
         return None
 
-    with _connect() as conn:
-        user_row = conn.execute(
+    with _connect() as db:
+        user_row = db.fetchone(
             "SELECT * FROM users WHERE email = ? OR username = ?",
             (clean_identifier, clean_identifier),
-        ).fetchone()
+        )
         if not user_row:
             return None
 
-        has_pw = bool(user_row["has_password"]) if "has_password" in user_row.keys() else True
+        has_pw = bool(user_row.get("has_password", 1))
         if not has_pw:
-            oauth_row = conn.execute(
+            oauth_row = db.fetchone(
                 "SELECT provider FROM oauth_accounts WHERE user_id = ? ORDER BY id ASC LIMIT 1",
                 (user_row["id"],),
-            ).fetchone()
+            )
             provider_label = oauth_row["provider"].title() if oauth_row else "Social"
             raise ValueError(
                 f"This account uses {provider_label} sign-in and has no password yet. "
@@ -279,23 +386,23 @@ def authenticate_user(identifier: str, password: str, remember_me: bool = False)
             return None
 
         now_iso = _utc_now().isoformat()
-        conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now_iso, user_row["id"]))
-        token = _create_session(conn, user_row["id"], remember_me)
-        updated_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_row["id"],)).fetchone()
-        conn.commit()
-        return {"token": token, "user": _row_to_user_dict(conn, updated_row)}
+        db.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now_iso, user_row["id"]))
+        token = _create_session(db, user_row["id"], remember_me)
+        updated_row = db.fetchone("SELECT * FROM users WHERE id = ?", (user_row["id"],))
+        db.commit()
+        return {"token": token, "user": _row_to_user_dict(db, updated_row)}
 
 
-def get_user_by_token(token: Optional[str]) -> Optional[dict]:
+def get_user_by_token(token: Optional[str]) -> Optional[dict[str, Any]]:
     if not token:
         return None
     init_db()
     token_hash = _hash_token(token.strip())
-    with _connect() as conn:
-        session_row = conn.execute(
+    with _connect() as db:
+        session_row = db.fetchone(
             "SELECT user_id, expires_at FROM sessions WHERE token_hash = ?",
             (token_hash,),
-        ).fetchone()
+        )
         if not session_row:
             return None
 
@@ -305,23 +412,23 @@ def get_user_by_token(token: Optional[str]) -> Optional[dict]:
             expires_at = _utc_now() - timedelta(seconds=1)
 
         if expires_at <= _utc_now():
-            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-            conn.commit()
+            db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+            db.commit()
             return None
 
-        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (session_row["user_id"],)).fetchone()
+        user_row = db.fetchone("SELECT * FROM users WHERE id = ?", (session_row["user_id"],))
         if not user_row:
             return None
-        return _row_to_user_dict(conn, user_row)
+        return _row_to_user_dict(db, user_row)
 
 
 def revoke_token(token: Optional[str]) -> None:
     if not token:
         return
     init_db()
-    with _connect() as conn:
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash_token(token.strip()),))
-        conn.commit()
+    with _connect() as db:
+        db.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash_token(token.strip()),))
+        db.commit()
 
 
 def record_user_activity(
@@ -335,8 +442,8 @@ def record_user_activity(
     init_db()
     in_words = len(input_text.split()) if input_text else 0
     out_words = len(output_text.split()) if output_text else 0
-    with _connect() as conn:
-        conn.execute(
+    with _connect() as db:
+        db.execute(
             """
             INSERT INTO user_activity (user_id, context, tone, minimal_rewrite, input_word_count, output_word_count, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -351,7 +458,7 @@ def record_user_activity(
                 _utc_now().isoformat(),
             ),
         )
-        conn.commit()
+        db.commit()
 
 
 def create_oauth_state(
@@ -363,19 +470,19 @@ def create_oauth_state(
     state = secrets.token_urlsafe(24)
     now = _utc_now()
     expires = now + timedelta(minutes=10)
-    with _connect() as conn:
-        conn.execute(
+    with _connect() as db:
+        db.execute(
             "DELETE FROM oauth_states WHERE expires_at <= ?",
             (now.isoformat(),),
         )
-        conn.execute(
+        db.execute(
             """
             INSERT INTO oauth_states (state, provider, remember_me, frontend_origin, created_at, expires_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
             (state, provider, 1 if remember_me else 0, frontend_origin, now.isoformat(), expires.isoformat()),
         )
-        conn.commit()
+        db.commit()
     return state
 
 
@@ -384,15 +491,15 @@ def consume_oauth_state(state: str, provider: str) -> Optional[tuple[bool, Optio
         return None
     init_db()
     now = _utc_now()
-    with _connect() as conn:
-        row = conn.execute(
+    with _connect() as db:
+        row = db.fetchone(
             "SELECT provider, remember_me, frontend_origin, expires_at FROM oauth_states WHERE state = ?",
             (state,),
-        ).fetchone()
+        )
         if not row:
             return None
-        conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
-        conn.commit()
+        db.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+        db.commit()
         if row["provider"] != provider:
             return None
         try:
@@ -409,7 +516,7 @@ def upsert_oauth_user(
     email: str,
     full_name: str,
     remember_me: bool = True,
-) -> dict:
+) -> dict[str, Any]:
     init_db()
     clean_email = (email or "").strip().lower()
     if not clean_email or "@" not in clean_email:
@@ -419,67 +526,67 @@ def upsert_oauth_user(
     avatar_letter = _compute_avatar_letter(clean_email, clean_name)
     now_iso = _utc_now().isoformat()
 
-    with _connect() as conn:
-        linked = conn.execute(
+    with _connect() as db:
+        linked = db.fetchone(
             "SELECT user_id FROM oauth_accounts WHERE provider = ? AND provider_user_id = ?",
             (provider, str(provider_user_id)),
-        ).fetchone()
+        )
 
         if linked:
             user_id = linked["user_id"]
-            conn.execute(
+            db.execute(
                 "UPDATE users SET last_login_at = ?, avatar_letter = ? WHERE id = ?",
                 (now_iso, avatar_letter, user_id),
             )
         else:
-            existing_user = conn.execute(
+            existing_user = db.fetchone(
                 "SELECT id FROM users WHERE email = ?",
                 (clean_email,),
-            ).fetchone()
+            )
             if existing_user:
                 user_id = existing_user["id"]
-                conn.execute(
+                db.execute(
                     "UPDATE users SET last_login_at = ? WHERE id = ?",
                     (now_iso, user_id),
                 )
             else:
                 random_pw = secrets.token_urlsafe(32)
                 pw_hash, pw_salt = _hash_password(random_pw)
-                username = _derive_unique_username(conn, clean_email, None)
-                cursor = conn.execute(
+                username = _derive_unique_username(db, clean_email, None)
+                user_id = db.insert_returning_id(
                     """
                     INSERT INTO users (full_name, email, username, password_hash, password_salt, has_password, avatar_letter, created_at, last_login_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (clean_name, clean_email, username, pw_hash, pw_salt, 0, avatar_letter, now_iso, now_iso),
                 )
-                user_id = cursor.lastrowid
 
-            conn.execute(
+            db.execute(
                 """
-                INSERT OR IGNORE INTO oauth_accounts (user_id, provider, provider_user_id, email, created_at)
+                INSERT INTO oauth_accounts (user_id, provider, provider_user_id, email, created_at)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (provider, provider_user_id) DO NOTHING
                 """,
                 (user_id, provider, str(provider_user_id), clean_email, now_iso),
             )
 
-        token = _create_session(conn, user_id, remember_me)
-        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        conn.commit()
-        return {"token": token, "user": _row_to_user_dict(conn, user_row)}
+        token = _create_session(db, user_id, remember_me)
+        user_row = db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
+        db.commit()
+        return {"token": token, "user": _row_to_user_dict(db, user_row)}
 
 
-def set_user_password(user_id: int, new_password: str, current_password: Optional[str] = None) -> dict:
+def set_user_password(user_id: int, new_password: str, current_password: Optional[str] = None) -> dict[str, Any]:
     init_db()
     if len(new_password) < 6:
         raise ValueError("New password must be at least 6 characters long.")
 
-    with _connect() as conn:
-        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    with _connect() as db:
+        user_row = db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
         if not user_row:
             raise ValueError("User account not found.")
 
-        has_pw = bool(user_row["has_password"]) if "has_password" in user_row.keys() else True
+        has_pw = bool(user_row.get("has_password", 1))
         if has_pw:
             if not current_password:
                 raise ValueError("Please enter your current password.")
@@ -488,17 +595,17 @@ def set_user_password(user_id: int, new_password: str, current_password: Optiona
                 raise ValueError("Current password is incorrect.")
 
         pw_hash, pw_salt = _hash_password(new_password)
-        conn.execute(
+        db.execute(
             "UPDATE users SET password_hash = ?, password_salt = ?, has_password = 1 WHERE id = ?",
             (pw_hash, pw_salt, user_id),
         )
-        updated_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        conn.commit()
-        return _row_to_user_dict(conn, updated_row)
+        updated_row = db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
+        db.commit()
+        return _row_to_user_dict(db, updated_row)
 
 
 def delete_user_account(user_id: int) -> None:
     init_db()
-    with _connect() as conn:
-        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-        conn.commit()
+    with _connect() as db:
+        db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        db.commit()

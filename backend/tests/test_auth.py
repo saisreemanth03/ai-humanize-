@@ -180,3 +180,16 @@ def test_oauth_providers_and_callback_flow(tmp_path, monkeypatch):
     assert del_res.status_code == 200
     me_after_del = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert me_after_del.status_code == 401
+
+
+def test_postgres_url_normalization(monkeypatch):
+    from app.services.auth_db import _get_postgres_url, is_postgres_enabled
+
+    monkeypatch.delenv("AUTH_DB_PATH", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@host:5432/mydb")
+    assert _get_postgres_url() == "postgresql://user:pass@host:5432/mydb"
+    assert is_postgres_enabled() is True
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert _get_postgres_url() is None
+    assert is_postgres_enabled() is False

@@ -120,16 +120,31 @@ export function AuthProvider({ children }) {
   }, [token]);
 
   const setPassword = useCallback(async ({ currentPassword, newPassword }) => {
-    const updatedUser = await setUserPassword({
-      current_password: currentPassword || undefined,
-      new_password: newPassword
-    });
-    setUser(updatedUser);
-    return updatedUser;
+    try {
+      const updatedUser = await setUserPassword({
+        current_password: currentPassword || undefined,
+        new_password: newPassword
+      });
+      setUser(updatedUser);
+      return updatedUser;
+    } catch (err) {
+      if (err?.status === 401) {
+        saveToken('', false);
+        setToken('');
+        setUser(null);
+      }
+      throw err;
+    }
   }, []);
 
   const deleteAccount = useCallback(async () => {
-    await deleteUserAccount();
+    try {
+      await deleteUserAccount();
+    } catch (err) {
+      if (err?.status !== 401) {
+        throw err;
+      }
+    }
     saveToken('', false);
     setToken('');
     setUser(null);

@@ -2,9 +2,10 @@ import os
 import json
 import asyncio
 from pathlib import Path
+from urllib.parse import quote
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from app.schemas import (
     HumanizeRequest,
@@ -15,6 +16,29 @@ from app.schemas import (
     MediaExtractResponse,
     ChatLinkExtractRequest,
     ChatLinkExtractResponse,
+    SignUpRequest,
+    SignInRequest,
+    UserProfile,
+    AuthResponse,
+)
+from app.services.auth_db import (
+    init_db,
+    register_user,
+    authenticate_user,
+    get_user_by_token,
+    revoke_token,
+    record_user_activity,
+    create_oauth_state,
+    consume_oauth_state,
+    upsert_oauth_user,
+)
+from app.services.oauth_providers import (
+    OAUTH_PROVIDERS,
+    get_provider_statuses,
+    build_authorize_url,
+    exchange_code_and_fetch_profile,
+    get_callback_url,
+    get_frontend_origin,
 )
 from app.services.humanizer import humanize, correct_missing_entities, humanize_stream
 from app.services.validator import validate, deterministic_validation_fallback
@@ -25,6 +49,7 @@ from app.utils.entity_checks import extract_entities, compare_entities, detailed
 from app.utils.robotic_detector import analyze_robotic_language
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+init_db()
 app = FastAPI(title="HumanizeAI API", version="2.0.0")
 origin = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
 app.add_middleware(
@@ -47,6 +72,153 @@ def root():
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+def _extract_bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return None
+
+
+@app.post("/auth/signup", response_model=AuthResponse)
+@app.post("/api/auth/signup", response_model=AuthResponse)
+def auth_signup(req: SignUpRequest):
+    try:
+        return register_user(
+            full_name=req.full_name,
+            email=req.email,
+            password=req.password,
+            username=req.username,
+            remember_me=req.remember_me,
+        )
+    except ValueError as e:
+        msg = str(e)
+        status_code = 409 if ("already exists" in msg.lower() or "already taken" in msg.lower()) else 422
+        raise HTTPException(status_code=status_code, detail=msg)
+
+
+@app.post("/auth/login", response_model=AuthResponse)
+@app.post("/api/auth/login", response_model=AuthResponse)
+def auth_login(req: SignInRequest):
+    auth_result = authenticate_user(
+        identifier=req.identifier,
+        password=req.password,
+        remember_me=req.remember_me,
+    )
+    if not auth_result:
+        raise HTTPException(status_code=401, detail="Invalid email/username or password.")
+    return auth_result
+
+
+@app.get("/auth/me", response_model=UserProfile)
+@app.get("/api/auth/me", response_model=UserProfile)
+def auth_me(authorization: str | None = Header(default=None)):
+    token = _extract_bearer_token(authorization)
+    user = get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated or session expired.")
+    return user
+
+
+@app.post("/auth/logout")
+@app.post("/api/auth/logout")
+def auth_logout(authorization: str | None = Header(default=None)):
+    token = _extract_bearer_token(authorization)
+    revoke_token(token)
+    return {"status": "ok"}
+
+
+@app.get("/auth/oauth/providers")
+@app.get("/api/auth/oauth/providers")
+def oauth_providers(request: Request):
+    return {"providers": get_provider_statuses(request)}
+
+
+@app.get("/auth/oauth/{provider}/start")
+@app.get("/api/auth/oauth/{provider}/start")
+def oauth_start(
+    provider: str,
+    request: Request,
+    remember_me: bool = True,
+    frontend_origin: str | None = None,
+):
+    key = provider.strip().lower()
+    if key not in OAUTH_PROVIDERS:
+        raise HTTPException(status_code=404, detail=f"Unsupported OAuth provider: {provider}")
+    resolved_frontend = get_frontend_origin(frontend_origin, request)
+    callback_url = get_callback_url(key, request)
+    state = create_oauth_state(key, remember_me=remember_me, frontend_origin=resolved_frontend)
+    try:
+        authorize_url = build_authorize_url(key, state, callback_url=callback_url)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    return RedirectResponse(url=authorize_url, status_code=302)
+
+
+@app.get("/auth/oauth/{provider}/callback")
+@app.get("/api/auth/oauth/{provider}/callback")
+async def oauth_callback(
+    provider: str,
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
+):
+    key = provider.strip().lower()
+    frontend = get_frontend_origin(None, request)
+
+    if key not in OAUTH_PROVIDERS:
+        return RedirectResponse(
+            url=f"{frontend}/oauth/callback?error={quote('Unsupported OAuth provider.')}",
+            status_code=302,
+        )
+
+    consumed = consume_oauth_state(state or "", key)
+    if consumed is None:
+        if error:
+            msg = error_description or f"{OAUTH_PROVIDERS[key]['label']} sign-in was cancelled or denied."
+            return RedirectResponse(url=f"{frontend}/oauth/callback?error={quote(msg)}", status_code=302)
+        return RedirectResponse(
+            url=f"{frontend}/oauth/callback?error={quote('Invalid or expired OAuth session state. Please try again.')}",
+            status_code=302,
+        )
+
+    remember_me, stored_frontend = consumed
+    frontend = get_frontend_origin(stored_frontend, request)
+
+    if error:
+        msg = error_description or f"{OAUTH_PROVIDERS[key]['label']} sign-in was cancelled or denied."
+        return RedirectResponse(url=f"{frontend}/oauth/callback?error={quote(msg)}", status_code=302)
+
+    if not code:
+        return RedirectResponse(
+            url=f"{frontend}/oauth/callback?error={quote('Missing authorization code from provider.')}",
+            status_code=302,
+        )
+
+    try:
+        callback_url = get_callback_url(key, request)
+        profile = await exchange_code_and_fetch_profile(key, code, callback_url=callback_url)
+        auth_payload = upsert_oauth_user(
+            provider=key,
+            provider_user_id=profile["provider_user_id"],
+            email=profile["email"],
+            full_name=profile["full_name"],
+            remember_me=remember_me,
+        )
+        return RedirectResponse(
+            url=f"{frontend}/oauth/callback#token={quote(auth_payload['token'])}&remember_me={'1' if remember_me else '0'}",
+            status_code=302,
+        )
+    except Exception as e:
+        return RedirectResponse(
+            url=f"{frontend}/oauth/callback?error={quote(str(e) or 'Social login failed.')}",
+            status_code=302,
+        )
 
 @app.post("/analyze-robotic")
 @app.post("/api/analyze-robotic")
@@ -119,7 +291,7 @@ def _put_in_cache(key, val):
 
 @app.post("/humanize")
 @app.post("/api/humanize")
-def process(req: HumanizeRequest):
+def process(req: HumanizeRequest, authorization: str | None = Header(default=None)):
     text = req.text.strip()
     if not text:
         raise HTTPException(status_code=422, detail="Enter some text before humanizing.")
@@ -244,11 +416,25 @@ def process(req: HumanizeRequest):
     if not req.api_key:
         _put_in_cache(cache_key, response_payload)
 
+    try:
+        auth_user = get_user_by_token(_extract_bearer_token(authorization))
+        if auth_user:
+            record_user_activity(
+                auth_user["id"],
+                req.context,
+                req.tone,
+                req.minimal_rewrite,
+                text,
+                result["humanized_text"],
+            )
+    except Exception:
+        pass
+
     return response_payload
 
 @app.post("/humanize-stream")
 @app.post("/api/humanize-stream")
-async def process_stream(req: HumanizeRequest):
+async def process_stream(req: HumanizeRequest, authorization: str | None = Header(default=None)):
     text = req.text.strip()
     if not text:
         raise HTTPException(status_code=422, detail="Enter some text before humanizing.")
@@ -350,6 +536,20 @@ async def process_stream(req: HumanizeRequest):
 
         if not req.api_key:
             _put_in_cache(cache_key, metadata_payload)
+
+        try:
+            auth_user = get_user_by_token(_extract_bearer_token(authorization))
+            if auth_user:
+                record_user_activity(
+                    auth_user["id"],
+                    req.context,
+                    req.tone,
+                    req.minimal_rewrite,
+                    text,
+                    final_text,
+                )
+        except Exception:
+            pass
 
         # Phase 3 (Completion): Special chunk containing Pass 2 metadata
         yield f"\n\n___METADATA___:{json.dumps(metadata_payload)}"

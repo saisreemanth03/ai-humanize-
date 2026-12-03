@@ -1,22 +1,43 @@
-import { useState, useEffect } from 'react';
-import { NavLink, Link } from 'react-router-dom';
-import { Feather, ArrowRight, Menu, X } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { NavLink, Link, useNavigate } from 'react-router-dom';
+import { Feather, ArrowRight, Menu, X, LogOut, ChevronDown, Sparkles } from 'lucide-react';
+import { useAuth, getUserAvatarLetter } from '../context/AuthContext';
 
 export default function Navbar() {
+  const { user, authLoading, logout } = useAuth();
+  const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef(null);
 
   const closeMobile = () => setMobileOpen(false);
+  const closeMenu = () => setMenuOpen(false);
 
-  // Close overlay on Escape key press
+  const avatarLetter = getUserAvatarLetter(user);
+
+  // Close overlays on Escape key press
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && mobileOpen) {
-        closeMobile();
+      if (e.key === 'Escape') {
+        if (mobileOpen) closeMobile();
+        if (menuOpen) closeMenu();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [mobileOpen]);
+  }, [mobileOpen, menuOpen]);
+
+  // Close desktop user popover on outside click
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    const handleClickOutside = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [menuOpen]);
 
   // Prevent background scroll when mobile navigation overlay is open
   useEffect(() => {
@@ -29,6 +50,13 @@ export default function Navbar() {
       document.body.style.overflow = '';
     };
   }, [mobileOpen]);
+
+  async function handleLogout() {
+    closeMenu();
+    closeMobile();
+    await logout();
+    navigate('/');
+  }
 
   return (
     <header className="nav">
@@ -113,6 +141,35 @@ export default function Navbar() {
 
         {mobileOpen && (
           <div className="mobile-cta-wrap">
+            {user ? (
+              <div className="mobile-user-card">
+                <div className="mobile-user-summary">
+                  <span className="user-avatar-circle" aria-hidden="true">
+                    {avatarLetter}
+                  </span>
+                  <div className="mobile-user-meta">
+                    <b>{user.full_name}</b>
+                    <span>{user.email}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="mobile-logout-btn"
+                  onClick={handleLogout}
+                >
+                  <LogOut size={16} /> Sign out
+                </button>
+              </div>
+            ) : (
+              <div className="mobile-auth-buttons">
+                <Link className="mobile-login-btn" to="/login" onClick={closeMobile}>
+                  Sign in
+                </Link>
+                <Link className="mobile-signup-btn" to="/signup" onClick={closeMobile}>
+                  Sign up
+                </Link>
+              </div>
+            )}
             <Link className="mobile-cta-btn" to="/studio/text" onClick={closeMobile}>
               Launch Studio <ArrowRight size={16} />
             </Link>
@@ -120,21 +177,110 @@ export default function Navbar() {
         )}
       </nav>
 
-      {/* Desktop CTA Button */}
-      <Link className="nav-cta" to="/studio/text">
-        Open Studio <ArrowRight size={16} />
-      </Link>
+      {/* Desktop CTA & Auth / User Avatar Actions */}
+      <div className="nav-actions">
+        {!authLoading && user ? (
+          <div className="user-menu-wrap" ref={menuRef}>
+            <button
+              type="button"
+              className="user-avatar-btn"
+              onClick={() => setMenuOpen((prev) => !prev)}
+              aria-expanded={menuOpen}
+              aria-haspopup="menu"
+              aria-label={`Account menu for ${user.email}`}
+              title={user.email}
+            >
+              <span className="user-avatar-circle" aria-hidden="true">
+                {avatarLetter}
+              </span>
+              <span className="user-avatar-email">{user.full_name || user.username}</span>
+              <ChevronDown size={14} className={`user-avatar-chevron ${menuOpen ? 'open' : ''}`} />
+            </button>
 
-      {/* Mobile Hamburger Toggle Button (Positioned at far right) */}
-      <button
-        type="button"
-        className="mobile-toggle"
-        aria-label="Open navigation menu"
-        aria-expanded={mobileOpen}
-        onClick={() => setMobileOpen(true)}
-      >
-        <Menu size={22} />
-      </button>
+            {menuOpen && (
+              <div className="user-dropdown" role="menu">
+                <div className="user-dropdown-header">
+                  <span className="user-avatar-circle lg" aria-hidden="true">
+                    {avatarLetter}
+                  </span>
+                  <div className="user-dropdown-identity">
+                    <b>{user.full_name}</b>
+                    <span>{user.email}</span>
+                    <small>@{user.username}</small>
+                  </div>
+                </div>
+                <div className="user-dropdown-stats">
+                  <Sparkles size={13} />
+                  <span>Saved studio runs: <b>{user.humanize_count ?? 0}</b></span>
+                </div>
+                <div className="user-dropdown-actions">
+                  <Link
+                    to="/studio/text"
+                    className="user-dropdown-item"
+                    role="menuitem"
+                    onClick={closeMenu}
+                  >
+                    Open Writing Studio
+                  </Link>
+                  <button
+                    type="button"
+                    className="user-dropdown-item danger"
+                    role="menuitem"
+                    onClick={handleLogout}
+                  >
+                    <LogOut size={14} /> Sign out
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            <NavLink
+              className={({ isActive }) => `nav-login-link ${isActive ? 'active' : ''}`}
+              to="/login"
+            >
+              Sign in
+            </NavLink>
+            <NavLink
+              className={({ isActive }) => `nav-signup-link ${isActive ? 'active' : ''}`}
+              to="/signup"
+            >
+              Sign up
+            </NavLink>
+          </>
+        )}
+
+        <Link className="nav-cta" to="/studio/text">
+          Open Studio <ArrowRight size={16} />
+        </Link>
+      </div>
+
+      {/* Mobile Header Right Controls: Email-initial Avatar (if signed in) + Hamburger */}
+      <div className="mobile-right-controls">
+        {!authLoading && user && (
+          <button
+            type="button"
+            className="mobile-avatar-pill"
+            aria-label={`Signed in as ${user.email}. Open menu`}
+            title={user.email}
+            onClick={() => setMobileOpen(true)}
+          >
+            <span className="user-avatar-circle sm" aria-hidden="true">
+              {avatarLetter}
+            </span>
+          </button>
+        )}
+        <button
+          type="button"
+          className="mobile-toggle"
+          aria-label="Open navigation menu"
+          aria-expanded={mobileOpen}
+          onClick={() => setMobileOpen(true)}
+        >
+          <Menu size={22} />
+        </button>
+      </div>
     </header>
   );
 }

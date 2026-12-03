@@ -1,0 +1,148 @@
+from fastapi.testclient import TestClient
+from app.main import app
+
+
+def test_signup_login_me_and_logout_persists_to_db(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_users.db"
+    monkeypatch.setenv("AUTH_DB_PATH", str(db_file))
+    client = TestClient(app)
+
+    # 1. Sign up new user
+    signup_res = client.post(
+        "/api/auth/signup",
+        json={
+            "full_name": "Sai Sri",
+            "email": "saisri@example.com",
+            "username": "saisri_dev",
+            "password": "securepassword123",
+            "remember_me": True,
+        },
+    )
+    assert signup_res.status_code == 200
+    data = signup_res.json()
+    assert data["token"]
+    assert data["user"]["email"] == "saisri@example.com"
+    assert data["user"]["username"] == "saisri_dev"
+    assert data["user"]["full_name"] == "Sai Sri"
+    assert data["user"]["avatar_letter"] == "S"
+    assert db_file.exists()
+
+    # 2. Duplicate email is rejected with 409
+    dup_res = client.post(
+        "/api/auth/signup",
+        json={
+            "full_name": "Other User",
+            "email": "saisri@example.com",
+            "password": "securepassword123",
+        },
+    )
+    assert dup_res.status_code == 409
+
+    # 3. Verify token via /api/auth/me
+    me_res = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {data['token']}"},
+    )
+    assert me_res.status_code == 200
+    assert me_res.json()["avatar_letter"] == "S"
+
+    # 4. Logout invalidates the session token
+    logout_res = client.post(
+        "/api/auth/logout",
+        headers={"Authorization": f"Bearer {data['token']}"},
+    )
+    assert logout_res.status_code == 200
+    me_after = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {data['token']}"},
+    )
+    assert me_after.status_code == 401
+
+    # 5. Sign in with email and then with username
+    login_email = client.post(
+        "/api/auth/login",
+        json={"identifier": "saisri@example.com", "password": "securepassword123", "remember_me": False},
+    )
+    assert login_email.status_code == 200
+    assert login_email.json()["user"]["avatar_letter"] == "S"
+
+    login_username = client.post(
+        "/api/auth/login",
+        json={"identifier": "saisri_dev", "password": "securepassword123", "remember_me": True},
+    )
+    assert login_username.status_code == 200
+    assert login_username.json()["user"]["email"] == "saisri@example.com"
+
+
+def test_invalid_login_rejected(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_invalid.db"
+    monkeypatch.setenv("AUTH_DB_PATH", str(db_file))
+    client = TestClient(app)
+
+    client.post(
+        "/api/auth/signup",
+        json={
+            "full_name": "Alex Morgan",
+            "email": "alex@example.com",
+            "password": "correctpassword",
+        },
+    )
+
+    bad_res = client.post(
+        "/api/auth/login",
+        json={"identifier": "alex@example.com", "password": "wrongpassword"},
+    )
+    assert bad_res.status_code == 401
+
+
+def test_oauth_providers_and_callback_flow(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_oauth.db"
+    monkeypatch.setenv("AUTH_DB_PATH", str(db_file))
+    client = TestClient(app)
+
+    # Providers endpoint lists Google, Facebook, GitHub, Microsoft
+    prov_res = client.get("/api/auth/oauth/providers")
+    assert prov_res.status_code == 200
+    ids = {p["id"]: p for p in prov_res.json()["providers"]}
+    assert {"google", "facebook", "github", "microsoft"}.issubset(ids.keys())
+
+    # Unconfigured provider returns 503 with setup instructions
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
+    unconfigured = client.get("/api/auth/oauth/google/start")
+    assert unconfigured.status_code == 503
+
+    # Configured provider redirects to Google OAuth and callback persists user + avatar_letter
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "fake-client-id")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "fake-client-secret")
+    start_res = client.get("/api/auth/oauth/google/start", follow_redirects=False)
+    assert start_res.status_code == 302
+    loc = start_res.headers["location"]
+    assert "accounts.google.com/o/oauth2/v2/auth" in loc
+
+    from urllib.parse import urlparse, parse_qs
+    state = parse_qs(urlparse(loc).query)["state"][0]
+
+    async def fake_exchange(provider, code, callback_url=None):
+        assert provider == "google"
+        assert code == "test-auth-code"
+        return {
+            "provider_user_id": "google-uid-123",
+            "email": "priya@example.com",
+            "full_name": "Priya Nair",
+        }
+
+    monkeypatch.setattr("app.main.exchange_code_and_fetch_profile", fake_exchange)
+    cb_res = client.get(
+        f"/api/auth/oauth/google/callback?code=test-auth-code&state={state}",
+        follow_redirects=False,
+    )
+    assert cb_res.status_code == 302
+    cb_loc = cb_res.headers["location"]
+    assert "/oauth/callback#token=" in cb_loc
+
+    token = parse_qs(urlparse(cb_loc).fragment)["token"][0]
+    me_res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me_res.status_code == 200
+    assert me_res.json()["email"] == "priya@example.com"
+    assert me_res.json()["avatar_letter"] == "P"

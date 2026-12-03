@@ -1,7 +1,32 @@
 const BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
-async function request(path, options) {
+export const AUTH_TOKEN_KEY = 'humanizeai_auth_token';
+
+export function getStoredToken() {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY) || sessionStorage.getItem(AUTH_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function buildHeaders(extra = {}, includeAuth = true) {
+  const headers = { ...extra };
+  if (includeAuth) {
+    const token = getStoredToken();
+    if (token && !headers.Authorization) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+  return headers;
+}
+
+async function request(path, options = {}) {
   let response;
-  try { response = await fetch(`${BASE}${path}`, options); }
+  const mergedOptions = {
+    ...options,
+    headers: buildHeaders(options.headers || {}),
+  };
+  try { response = await fetch(`${BASE}${path}`, mergedOptions); }
   catch { throw new Error('Could not reach the HumanizeAI server. Check that the backend is running.'); }
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -21,7 +46,7 @@ export async function humanizeText(data, onChunk) {
   try {
     const response = await fetch(`${BASE}/api/humanize-stream`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(data)
     });
 
@@ -87,4 +112,42 @@ export const extractYouTube = (url) => request('/api/extract-youtube', { method:
 export const fetchChatLink = (url) => request('/api/fetch-chat-link', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ url }) });
 export const fetchAiLink = (url) => request('/api/fetch-ai-link', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ url }) });
 export const analyzeRobotic = (text) => request('/api/analyze-robotic', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text }) });
+
+export const signupUser = (data) =>
+  request('/api/auth/signup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  });
+
+export const loginUser = (data) =>
+  request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  });
+
+export const fetchCurrentUser = (tokenOverride) =>
+  request('/api/auth/me', {
+    method: 'GET',
+    headers: tokenOverride ? { Authorization: `Bearer ${tokenOverride}` } : {}
+  });
+
+export const logoutUser = (tokenOverride) =>
+  request('/api/auth/logout', {
+    method: 'POST',
+    headers: tokenOverride ? { Authorization: `Bearer ${tokenOverride}` } : {}
+  });
+
+export const fetchOAuthProviders = () =>
+  request('/api/auth/oauth/providers', {
+    method: 'GET'
+  });
+
+export function getOAuthStartUrl(provider, rememberMe = true) {
+  const origin = typeof window !== 'undefined' && window.location?.origin
+    ? `&frontend_origin=${encodeURIComponent(window.location.origin)}`
+    : '';
+  return `${BASE}/api/auth/oauth/${encodeURIComponent(provider)}/start?remember_me=${rememberMe ? 'true' : 'false'}${origin}`;
+}
 

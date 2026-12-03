@@ -89,3 +89,33 @@ class ChatLinkExtractResponse(BaseModel):
     turns_count: int = 1
     warnings: list[str] = []
 
+
+class SignUpRequest(BaseModel):
+    full_name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=254)
+    username: Optional[str] = Field(default=None, max_length=60)
+    password: str = Field(min_length=6, max_length=128)
+    remember_me: bool = True
+
+
+class SignInRequest(BaseModel):
+    identifier: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+    remember_me: bool = False
+
+
+class UserProfile(BaseModel):
+    id: int
+    full_name: str
+    email: str
+    username: str
+    avatar_letter: str
+    created_at: str
+    last_login_at: Optional[str] = None
+    humanize_count: int = 0
+
+
+class AuthResponse(BaseModel):
+    token: str
+    user: UserProfile
+

@@ -4,6 +4,7 @@ import Home from './pages/Home';
 import Login from './pages/Login';
 import SignUp from './pages/SignUp';
 import OAuthCallback from './pages/OAuthCallback';
+import Account from './pages/Account';
 import StudioLayout from './layouts/StudioLayout';
 import TextStudio from './pages/studio/TextStudio';
 import DocumentStudio from './pages/studio/DocumentStudio';
@@ -24,6 +25,7 @@ export default function App() {
           <Route path="/login" element={<Login />} />
           <Route path="/signup" element={<SignUp />} />
           <Route path="/oauth/callback" element={<OAuthCallback />} />
+          <Route path="/account" element={<Account />} />
 
           {/* Studio Workspace (Independent layout with no home hero) */}
           <Route path="/studio" element={<StudioLayout />}>

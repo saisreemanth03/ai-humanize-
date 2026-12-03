@@ -152,6 +152,13 @@ export default function Navbar() {
                     <span>{user.email}</span>
                   </div>
                 </div>
+                <Link
+                  to="/account"
+                  className="mobile-login-btn"
+                  onClick={closeMobile}
+                >
+                  Account &amp; Password
+                </Link>
                 <button
                   type="button"
                   className="mobile-logout-btn"
@@ -214,6 +221,14 @@ export default function Navbar() {
                   <span>Saved studio runs: <b>{user.humanize_count ?? 0}</b></span>
                 </div>
                 <div className="user-dropdown-actions">
+                  <Link
+                    to="/account"
+                    className="user-dropdown-item"
+                    role="menuitem"
+                    onClick={closeMenu}
+                  >
+                    Account &amp; Password
+                  </Link>
                   <Link
                     to="/studio/text"
                     className="user-dropdown-item"

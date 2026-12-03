@@ -20,6 +20,7 @@ from app.schemas import (
     SignInRequest,
     UserProfile,
     AuthResponse,
+    SetPasswordRequest,
 )
 from app.services.auth_db import (
     init_db,
@@ -31,6 +32,8 @@ from app.services.auth_db import (
     create_oauth_state,
     consume_oauth_state,
     upsert_oauth_user,
+    set_user_password,
+    delete_user_account,
 )
 from app.services.oauth_providers import (
     OAUTH_PROVIDERS,
@@ -103,11 +106,14 @@ def auth_signup(req: SignUpRequest):
 @app.post("/auth/login", response_model=AuthResponse)
 @app.post("/api/auth/login", response_model=AuthResponse)
 def auth_login(req: SignInRequest):
-    auth_result = authenticate_user(
-        identifier=req.identifier,
-        password=req.password,
-        remember_me=req.remember_me,
-    )
+    try:
+        auth_result = authenticate_user(
+            identifier=req.identifier,
+            password=req.password,
+            remember_me=req.remember_me,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=401, detail=str(e))
     if not auth_result:
         raise HTTPException(status_code=401, detail="Invalid email/username or password.")
     return auth_result
@@ -128,6 +134,34 @@ def auth_me(authorization: str | None = Header(default=None)):
 def auth_logout(authorization: str | None = Header(default=None)):
     token = _extract_bearer_token(authorization)
     revoke_token(token)
+    return {"status": "ok"}
+
+
+@app.post("/auth/set-password", response_model=UserProfile)
+@app.post("/api/auth/set-password", response_model=UserProfile)
+def auth_set_password(req: SetPasswordRequest, authorization: str | None = Header(default=None)):
+    token = _extract_bearer_token(authorization)
+    user = get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated or session expired.")
+    try:
+        return set_user_password(
+            user_id=user["id"],
+            new_password=req.new_password,
+            current_password=req.current_password,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/auth/account")
+@app.delete("/api/auth/account")
+def auth_delete_account(authorization: str | None = Header(default=None)):
+    token = _extract_bearer_token(authorization)
+    user = get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated or session expired.")
+    delete_user_account(user["id"])
     return {"status": "ok"}
 
 

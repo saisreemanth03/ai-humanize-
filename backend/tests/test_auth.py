@@ -146,3 +146,37 @@ def test_oauth_providers_and_callback_flow(tmp_path, monkeypatch):
     assert me_res.status_code == 200
     assert me_res.json()["email"] == "priya@example.com"
     assert me_res.json()["avatar_letter"] == "P"
+    assert me_res.json()["has_password"] is False
+
+    # OAuth-only account explains Google sign-in if password login attempted before setting password
+    oauth_pw_attempt = client.post(
+        "/api/auth/login",
+        json={"identifier": "priya@example.com", "password": "somepassword"},
+    )
+    assert oauth_pw_attempt.status_code == 401
+    assert "Google sign-in" in oauth_pw_attempt.json()["detail"]
+
+    # Set password from active OAuth session (no current_password required)
+    set_pw_res = client.post(
+        "/api/auth/set-password",
+        json={"new_password": "newsecretpassword"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert set_pw_res.status_code == 200
+    assert set_pw_res.json()["has_password"] is True
+
+    # Now password login succeeds
+    pw_login = client.post(
+        "/api/auth/login",
+        json={"identifier": "priya@example.com", "password": "newsecretpassword"},
+    )
+    assert pw_login.status_code == 200
+
+    # Delete / reset account removes user and invalidates session
+    del_res = client.delete(
+        "/api/auth/account",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert del_res.status_code == 200
+    me_after_del = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me_after_del.status_code == 401

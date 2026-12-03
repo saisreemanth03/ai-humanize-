@@ -50,12 +50,16 @@ def init_db() -> None:
                 username TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
                 password_salt TEXT NOT NULL,
+                has_password INTEGER NOT NULL DEFAULT 1,
                 avatar_letter TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 last_login_at TEXT
             )
             """
         )
+        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "has_password" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN has_password INTEGER NOT NULL DEFAULT 1")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sessions (
@@ -167,12 +171,19 @@ def _row_to_user_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
         "SELECT COUNT(*) AS total FROM user_activity WHERE user_id = ?",
         (row["id"],),
     ).fetchone()
+    oauth_rows = conn.execute(
+        "SELECT provider FROM oauth_accounts WHERE user_id = ? ORDER BY id ASC",
+        (row["id"],),
+    ).fetchall()
+    has_pw = bool(row["has_password"]) if "has_password" in row.keys() else True
     return {
         "id": row["id"],
         "full_name": row["full_name"],
         "email": row["email"],
         "username": row["username"],
         "avatar_letter": row["avatar_letter"] or _compute_avatar_letter(row["email"], row["full_name"]),
+        "has_password": has_pw,
+        "linked_providers": [r["provider"] for r in oauth_rows],
         "created_at": row["created_at"],
         "last_login_at": row["last_login_at"],
         "humanize_count": int(count_row["total"]) if count_row else 0,
@@ -225,10 +236,10 @@ def register_user(
 
         cursor = conn.execute(
             """
-            INSERT INTO users (full_name, email, username, password_hash, password_salt, avatar_letter, created_at, last_login_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO users (full_name, email, username, password_hash, password_salt, has_password, avatar_letter, created_at, last_login_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (clean_name, clean_email, final_username, password_hash, password_salt, avatar_letter, now_iso, now_iso),
+            (clean_name, clean_email, final_username, password_hash, password_salt, 1, avatar_letter, now_iso, now_iso),
         )
         user_id = cursor.lastrowid
         token = _create_session(conn, user_id, remember_me)
@@ -250,6 +261,18 @@ def authenticate_user(identifier: str, password: str, remember_me: bool = False)
         ).fetchone()
         if not user_row:
             return None
+
+        has_pw = bool(user_row["has_password"]) if "has_password" in user_row.keys() else True
+        if not has_pw:
+            oauth_row = conn.execute(
+                "SELECT provider FROM oauth_accounts WHERE user_id = ? ORDER BY id ASC LIMIT 1",
+                (user_row["id"],),
+            ).fetchone()
+            provider_label = oauth_row["provider"].title() if oauth_row else "Social"
+            raise ValueError(
+                f"This account uses {provider_label} sign-in and has no password yet. "
+                f"Click 'Continue with {provider_label}' below, then set a password in Account Settings."
+            )
 
         computed_hash, _ = _hash_password(password, user_row["password_salt"])
         if not hmac.compare_digest(computed_hash, user_row["password_hash"]):
@@ -425,10 +448,10 @@ def upsert_oauth_user(
                 username = _derive_unique_username(conn, clean_email, None)
                 cursor = conn.execute(
                     """
-                    INSERT INTO users (full_name, email, username, password_hash, password_salt, avatar_letter, created_at, last_login_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO users (full_name, email, username, password_hash, password_salt, has_password, avatar_letter, created_at, last_login_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (clean_name, clean_email, username, pw_hash, pw_salt, avatar_letter, now_iso, now_iso),
+                    (clean_name, clean_email, username, pw_hash, pw_salt, 0, avatar_letter, now_iso, now_iso),
                 )
                 user_id = cursor.lastrowid
 
@@ -444,3 +467,38 @@ def upsert_oauth_user(
         user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         conn.commit()
         return {"token": token, "user": _row_to_user_dict(conn, user_row)}
+
+
+def set_user_password(user_id: int, new_password: str, current_password: Optional[str] = None) -> dict:
+    init_db()
+    if len(new_password) < 6:
+        raise ValueError("New password must be at least 6 characters long.")
+
+    with _connect() as conn:
+        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user_row:
+            raise ValueError("User account not found.")
+
+        has_pw = bool(user_row["has_password"]) if "has_password" in user_row.keys() else True
+        if has_pw:
+            if not current_password:
+                raise ValueError("Please enter your current password.")
+            computed_hash, _ = _hash_password(current_password, user_row["password_salt"])
+            if not hmac.compare_digest(computed_hash, user_row["password_hash"]):
+                raise ValueError("Current password is incorrect.")
+
+        pw_hash, pw_salt = _hash_password(new_password)
+        conn.execute(
+            "UPDATE users SET password_hash = ?, password_salt = ?, has_password = 1 WHERE id = ?",
+            (pw_hash, pw_salt, user_id),
+        )
+        updated_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        conn.commit()
+        return _row_to_user_dict(conn, updated_row)
+
+
+def delete_user_account(user_id: int) -> None:
+    init_db()
+    with _connect() as conn:
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        conn.commit()

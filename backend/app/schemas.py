@@ -110,6 +110,8 @@ class UserProfile(BaseModel):
     email: str
     username: str
     avatar_letter: str
+    has_password: bool = True
+    linked_providers: list[str] = []
     created_at: str
     last_login_at: Optional[str] = None
     humanize_count: int = 0
@@ -118,4 +120,9 @@ class UserProfile(BaseModel):
 class AuthResponse(BaseModel):
     token: str
     user: UserProfile
+
+
+class SetPasswordRequest(BaseModel):
+    current_password: Optional[str] = Field(default=None, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
 

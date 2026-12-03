@@ -139,6 +139,18 @@ export const logoutUser = (tokenOverride) =>
     headers: tokenOverride ? { Authorization: `Bearer ${tokenOverride}` } : {}
   });
 
+export const setUserPassword = (data) =>
+  request('/api/auth/set-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  });
+
+export const deleteUserAccount = () =>
+  request('/api/auth/account', {
+    method: 'DELETE'
+  });
+
 export const fetchOAuthProviders = () =>
   request('/api/auth/oauth/providers', {
     method: 'GET'

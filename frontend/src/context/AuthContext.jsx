@@ -5,7 +5,9 @@ import {
   loginUser,
   signupUser,
   fetchCurrentUser,
-  logoutUser
+  logoutUser,
+  setUserPassword,
+  deleteUserAccount
 } from '../services/api';
 
 const AuthContext = createContext(null);
@@ -117,6 +119,22 @@ export function AuthProvider({ children }) {
     }
   }, [token]);
 
+  const setPassword = useCallback(async ({ currentPassword, newPassword }) => {
+    const updatedUser = await setUserPassword({
+      current_password: currentPassword || undefined,
+      new_password: newPassword
+    });
+    setUser(updatedUser);
+    return updatedUser;
+  }, []);
+
+  const deleteAccount = useCallback(async () => {
+    await deleteUserAccount();
+    saveToken('', false);
+    setToken('');
+    setUser(null);
+  }, []);
+
   return (
     <AuthContext.Provider
       value={{
@@ -127,6 +145,8 @@ export function AuthProvider({ children }) {
         signup,
         completeOAuthLogin,
         logout,
+        setPassword,
+        deleteAccount,
         refreshUser
       }}
     >
